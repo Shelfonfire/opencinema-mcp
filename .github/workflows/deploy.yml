@@ -1,0 +1,126 @@
+name: Deploy to AWS Lambda
+
+on:
+  push:
+    branches: [main]
+
+env:
+  AWS_REGION: eu-west-2
+  ECR_REPO: opencinema-mcp
+  LAMBDA_FUNCTION: opencinema-mcp
+  LAMBDA_ROLE: opencinema-mcp-lambda-role
+  AWS_ACCOUNT: "716171483364"
+  DATA_BUCKET: opencinema-data-716171483364
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Create ECR repo if not exists
+        run: |
+          aws ecr describe-repositories --repository-names $ECR_REPO 2>/dev/null || \
+          aws ecr create-repository --repository-name $ECR_REPO --image-scanning-configuration scanOnPush=false
+
+      - name: Login to ECR
+        run: |
+          aws ecr get-login-password --region $AWS_REGION | \
+          docker login --username AWS --password-stdin $AWS_ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com
+
+      - name: Build and push image
+        run: |
+          IMAGE_URI=$AWS_ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPO:latest
+          docker build -t $ECR_REPO .
+          docker tag $ECR_REPO:latest $IMAGE_URI
+          docker push $IMAGE_URI
+          echo "IMAGE_URI=$IMAGE_URI" >> $GITHUB_ENV
+
+      - name: Create IAM role if not exists
+        run: |
+          aws iam get-role --role-name $LAMBDA_ROLE 2>/dev/null || \
+          aws iam create-role \
+            --role-name $LAMBDA_ROLE \
+            --assume-role-policy-document '{
+              "Version": "2012-10-17",
+              "Statement": [{
+                "Effect": "Allow",
+                "Principal": {"Service": "lambda.amazonaws.com"},
+                "Action": "sts:AssumeRole"
+              }]
+            }'
+          aws iam attach-role-policy \
+            --role-name $LAMBDA_ROLE \
+            --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole 2>/dev/null || true
+
+          # S3 read access for cinema.db
+          aws iam put-role-policy \
+            --role-name $LAMBDA_ROLE \
+            --policy-name S3ReadAccess \
+            --policy-document "{
+              \"Version\": \"2012-10-17\",
+              \"Statement\": [{
+                \"Effect\": \"Allow\",
+                \"Action\": [\"s3:GetObject\"],
+                \"Resource\": \"arn:aws:s3:::${DATA_BUCKET}/*\"
+              }]
+            }" 2>/dev/null || true
+
+      - name: Deploy Lambda function
+        run: |
+          ROLE_ARN=arn:aws:iam::$AWS_ACCOUNT:role/$LAMBDA_ROLE
+
+          if aws lambda get-function --function-name $LAMBDA_FUNCTION 2>/dev/null; then
+            echo "Updating existing function..."
+            aws lambda update-function-code \
+              --function-name $LAMBDA_FUNCTION \
+              --image-uri $IMAGE_URI
+            aws lambda wait function-updated --function-name $LAMBDA_FUNCTION
+          else
+            echo "Creating new function..."
+            sleep 10
+            aws lambda create-function \
+              --function-name $LAMBDA_FUNCTION \
+              --role $ROLE_ARN \
+              --package-type Image \
+              --code ImageUri=$IMAGE_URI \
+              --timeout 30 \
+              --memory-size 256 \
+              --environment "Variables={DATA_BUCKET=${DATA_BUCKET},CINEMA_DB_PATH=/tmp/cinema.db}"
+            aws lambda wait function-active-v2 --function-name $LAMBDA_FUNCTION
+          fi
+
+      - name: Configure Function URL
+        run: |
+          aws lambda add-permission \
+            --function-name $LAMBDA_FUNCTION \
+            --statement-id FunctionURLAllowPublicAccess \
+            --action lambda:InvokeFunctionUrl \
+            --principal "*" \
+            --function-url-auth-type NONE 2>/dev/null || true
+          aws lambda add-permission \
+            --function-name $LAMBDA_FUNCTION \
+            --statement-id FunctionURLAllowInvoke \
+            --action lambda:InvokeFunction \
+            --principal "*" 2>/dev/null || true
+
+          if aws lambda get-function-url-config --function-name $LAMBDA_FUNCTION 2>/dev/null; then
+            aws lambda update-function-url-config \
+              --function-name $LAMBDA_FUNCTION \
+              --auth-type NONE \
+              --invoke-mode BUFFERED
+          else
+            aws lambda create-function-url-config \
+              --function-name $LAMBDA_FUNCTION \
+              --auth-type NONE \
+              --invoke-mode BUFFERED
+          fi
+          URL=$(aws lambda get-function-url-config --function-name $LAMBDA_FUNCTION --query 'FunctionUrl' --output text)
+          echo "Function URL: ${URL}mcp"
